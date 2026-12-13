@@ -1,6 +1,7 @@
 package nix
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/BurntSushi/toml"
@@ -20,21 +21,25 @@ type RealFileDecoder struct {
 
 func (d RealFileDecoder) DecodeIntoFlakeSettings(configFilePath string, fs *FlakeSettings) error {
 
+	usingDefault := configFilePath == ""
+	if usingDefault {
+		configFilePath = fallbackConfigPath
+	}
+
 	file, err := expandTilde(configFilePath, d.UserHomeDir)
 	if err != nil {
 		return err
 	}
 
 	if _, err := d.Stat(file); err != nil {
-		file, err = expandTilde(fallbackConfigPath, d.UserHomeDir)
-		if err != nil {
-			return err
+		if usingDefault {
+			return fmt.Errorf("no config file at %s: create one or pass --config: %w", file, err)
 		}
+
+		return fmt.Errorf("config file %s: %w", file, err)
 	}
 
-	if _, err = d.DecodeFile(file, fs); err != nil {
-		return err
-	}
+	_, err = d.DecodeFile(file, fs)
 
-	return nil
+	return err
 }

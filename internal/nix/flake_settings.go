@@ -1,19 +1,17 @@
 package nix
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"slices"
-	"strings"
 )
 
 type FlakeSettings struct {
 	FlakeDir        string          `toml:"flake_dir"`
 	FlakeConfigName string          `toml:"flake_config_name"`
 	PackageDetails  *PackageDetails `toml:"pkgs"`
-	DataGenerator   GetsNixData
+	dataGenerator   getsNixData
 }
 
 type PackageDetails struct {
@@ -29,50 +27,71 @@ func (f FlakeSettings) ConfigName() string {
 	return f.FlakeConfigName
 }
 
-func (f FlakeSettings) GetPackagePaths() ([]string, error) {
-	return f.DataGenerator.getPackagePaths(f.FlakeDir, f.FlakeConfigName)
-}
+// GetPackages fetches every package in the flake with a single nix eval and
+// drops the ones that cannot be checked: ignored packages, and packages with
+// no version (things like darwin-manpages cannot be looked up in nixpkgs).
+//
+// Overridden packages keep their local name, annotated with the nixpkgs name,
+// but remember which attribute their version should be looked up under.
+func (f FlakeSettings) GetPackages() ([]PackageCheck, error) {
 
-func (f FlakeSettings) GetPackage(path string) (*Package, error) {
-
-	pkg, err := f.DataGenerator.getPackageFromPath(path)
+	packages, err := f.dataGenerator.getPackages(f.FlakeDir, f.FlakeConfigName)
 	if err != nil {
 		return nil, err
 	}
 
-	// Don't look for updates for ignored packages. Additionally,
-	// some packages, things like darwin-help, darwin-manpages, etc
-	// don't have a version and can't be fetched from Nixpkgs (and therefor
-	// cannot be updated by the method this app uses)
-	// In that case, just skip them. If you're not seeing packages (that you know
-	// you have installed) in the output table, this could be why
-	if !slices.Contains(f.PackageDetails.Ignore, pkg.Name) && !pkg.isNonVersioned() {
+	details := f.packageDetails()
+	checks := make([]PackageCheck, 0, len(packages))
+
+	for _, pkg := range packages {
+		// Don't look for updates for ignored packages. Additionally,
+		// some packages, things like darwin-help, darwin-manpages, etc
+		// don't have a version and can't be fetched from Nixpkgs (and therefor
+		// cannot be updated by the method this app uses)
+		// In that case, just skip them. If you're not seeing packages (that you know
+		// you have installed) in the output table, this could be why
+		if slices.Contains(details.Ignore, pkg.Name) || pkg.isNonVersioned() {
+			continue
+		}
 
 		lookupName := pkg.Name
-		overrideName, ok := f.PackageDetails.Overrides[pkg.Name]
-		if ok {
+		if overrideName, ok := details.Overrides[pkg.Name]; ok {
 			pkg.Name = fmt.Sprintf("%s (%s)", pkg.Name, overrideName)
 			lookupName = overrideName
 		}
 
-		unstableVersion, err := f.DataGenerator.getUnstableVersion(lookupName)
-		if err != nil {
-			return nil, err
-		}
-
-		if *unstableVersion != *pkg.CurrentVersion {
-			pkg.Update = unstableVersion
-		}
-
-		return pkg, nil
+		checks = append(checks, PackageCheck{
+			Package:    pkg,
+			LookupName: lookupName,
+		})
 	}
 
-	return nil, nil
+	return checks, nil
+}
+
+// GetUnstableVersions resolves every lookup name against nixpkgs unstable in a
+// single nix eval. A missing or broken attribute comes back as a nil entry.
+func (f FlakeSettings) GetUnstableVersions(names []string) (map[string]*string, error) {
+	if len(names) == 0 {
+		return map[string]*string{}, nil
+	}
+
+	return f.dataGenerator.getUnstableVersions(names)
+}
+
+// packageDetails tolerates a config with no [pkgs] section.
+func (f FlakeSettings) packageDetails() PackageDetails {
+	if f.PackageDetails == nil {
+		return PackageDetails{}
+	}
+
+	return *f.PackageDetails
 }
 
 func NewFlakeSettings(configPath string,
 	decoder Decoder,
-	dataGenerator GetsNixData,
+	dataGenerator getsNixData,
+	hostName GetsHostName,
 ) (*FlakeSettings, error) {
 
 	var flakeSettings FlakeSettings
@@ -89,21 +108,19 @@ func NewFlakeSettings(configPath string,
 	flakeSettings.FlakeConfigName = os.ExpandEnv(flakeSettings.FlakeConfigName)
 
 	if flakeSettings.FlakeConfigName == "" {
-		var stdout bytes.Buffer
-		var stderr bytes.Buffer
-
-		cmd := exec.Command("scutil", "--get", "LocalHostName")
-
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-
-		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("hostname failed: %w: %s", err, stderr.String())
+		name, err := hostName.HostName()
+		if err != nil {
+			return nil, err
 		}
-		flakeSettings.FlakeConfigName = strings.TrimSpace(stdout.String())
+
+		if name == "" {
+			return nil, errors.New("could not determine host name, set flake_config_name in the config")
+		}
+
+		flakeSettings.FlakeConfigName = name
 	}
 
-	flakeSettings.DataGenerator = dataGenerator
+	flakeSettings.dataGenerator = dataGenerator
 
 	return &flakeSettings, nil
 }

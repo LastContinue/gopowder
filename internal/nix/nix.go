@@ -1,31 +1,51 @@
 package nix
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
-	"sync"
 
 	"github.com/jedib0t/go-pretty/v6/table"
 )
 
+// GetsPackages is the read side of a FlakeSettings: one call returns every
+// package worth checking, another resolves their unstable versions in bulk.
 type GetsPackages interface {
 	Path() string
 	ConfigName() string
-	GetPackagePaths() ([]string, error)
-	GetPackage(string) (*Package, error)
+	GetPackages() ([]PackageCheck, error)
+	GetUnstableVersions([]string) (map[string]*string, error)
 }
 
-type GetsNixData interface {
-	getPackagePaths(string, string) ([]string, error)
-	getPackageFromPath(string) (*Package, error)
-	getUnstableVersion(string) (*string, error)
+// getsNixData is the thin layer on top of the actual `nix eval` calls.
+//
+// It is unexported on purpose: NixEval is its only implementation, and the
+// interface exists solely so this package's tests can substitute a fake for
+// Nix. An exported interface with unexported methods would advertise a contract
+// that nothing outside this package could ever satisfy.
+type getsNixData interface {
+	getPackages(flakeDir string, configName string) ([]Package, error)
+	getUnstableVersions(names []string) (map[string]*string, error)
 }
 
 type Package struct {
-	Name           string  `json:"name"`
-	CurrentVersion *string `json:"current_version"`
+	Name           string
+	CurrentVersion *string
 	Update         *string
+	// NotInNixpkgs marks a package the flake installs but nixpkgs has nothing
+	// under its lookup name, so it can never be checked (renamed, removed,
+	// broken, or unfree). It is reported separately from updates so users can
+	// ignore it or add an override instead of it silently looking up to date.
+	NotInNixpkgs bool
+}
+
+// PackageCheck pairs a package with the nixpkgs attribute name its unstable
+// version should be looked up under. They differ when the config sets an
+// override, e.g. "nix" -> "nixVersions.latest".
+type PackageCheck struct {
+	Package    Package
+	LookupName string
 }
 
 func (p Package) isNonVersioned() bool {
@@ -33,22 +53,33 @@ func (p Package) isNonVersioned() bool {
 }
 
 type RunSummary struct {
-	Packages    []Package
-	UpdateNames []string
+	Packages     []Package
+	UpdateNames  []string
+	MissingNames []string
 }
 
 func (r RunSummary) ToTable() []table.Row {
-	var rows []table.Row
+	rows := make([]table.Row, 0, len(r.Packages)+1)
 
 	rows = append(rows, table.Row{"Name", "Current Version", "Update"})
 
 	for _, pkg := range r.Packages {
 		var update string
-		if pkg.Update != nil {
+		switch {
+		case pkg.Update != nil:
 			update = *pkg.Update
+		case pkg.NotInNixpkgs:
+			// No version to compare against; the summary line lists these by
+			// name so the dash has an explanation.
+			update = "-"
 		}
+		var version string
+		if pkg.CurrentVersion != nil {
+			version = *pkg.CurrentVersion
+		}
+
 		row := table.Row{
-			pkg.Name, *pkg.CurrentVersion, green(update),
+			pkg.Name, version, update,
 		}
 		rows = append(rows, row)
 	}
@@ -56,104 +87,91 @@ func (r RunSummary) ToTable() []table.Row {
 	return rows
 }
 
-func Run(flakeSettings GetsPackages, progressInitFn func(int) MarksProgress) (*RunSummary, error) {
+func Run(flakeSettings GetsPackages) (*RunSummary, error) {
 
-	spinnerMsg := fmt.Sprintf(
-		" Querying Darwin Flake\n    • location:'%s'\n    • config:  '%s' \n",
+	// The spinner has to stay the bottom-most line, so the config detail is
+	// printed once above it rather than being repainted with every frame.
+	// Trying a multi-line version like platypus-powder-ping caused me a headache.
+	// may revisit later.
+	writeOut(fmt.Sprintf(
+		"Current Config:\n    • location:'%s'\n    • config:  '%s'\n",
 		flakeSettings.Path(),
 		flakeSettings.ConfigName(),
-	)
+	))
 
-	finalMsg := fmt.Sprintf(
-		// "yes", spacing is different on this line due to lack of spinner
-		"   Querying Darwin Flake ✅\n    • location:'%s'\n    • config:  '%s' \n",
-		flakeSettings.Path(),
-		flakeSettings.ConfigName(),
-	)
+	queryFlakeMsg := "Querying Darwin Flake"
+	queryFlakeFinalMsg := "Querying Darwin Flake ✅\n"
 
-	// Good argument could be made for taking this out of here an moving it it into main...
-	paths, err := spinWhile(spinnerMsg, finalMsg, func() ([]string, error) {
-		return flakeSettings.GetPackagePaths()
+	checks, err := spinWhile(queryFlakeMsg, queryFlakeFinalMsg, flakeSettings.GetPackages)
+	if err != nil {
+		return nil, err
+	}
+
+	lookupMsg := fmt.Sprintf("Comparing %d packages against nixpkgs unstable", len(checks))
+	lookupFinalMsg := fmt.Sprintf("Compared %d packages against nixpkgs unstable ✅\n", len(checks))
+
+	versions, err := spinWhile(lookupMsg, lookupFinalMsg, func() (map[string]*string, error) {
+		return flakeSettings.GetUnstableVersions(lookupNames(checks))
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	pm := progressInitFn(len(paths))
+	packages := make([]Package, 0, len(checks))
+	for _, check := range checks {
+		pkg := check.Package
+		unstable := versions[check.LookupName]
 
-	// goroutine logic for this was a bit long, so separated it out
-	packages, err := goGetPackages(paths, flakeSettings.GetPackage, pm)
-	if err != nil {
-		return nil, err
+		switch {
+		// nixpkgs has no attribute under this name. It cannot have an update,
+		// but it is worth surfacing: the user can ignore it or add an override
+		// (e.g. pandoc-cli = "pandoc").
+		case unstable == nil:
+			pkg.NotInNixpkgs = true
+		// A package with no current version can't be compared against
+		// nixpkgs, so it never gets an update.
+		case !pkg.isNonVersioned() && *unstable != *pkg.CurrentVersion:
+			pkg.Update = unstable
+		}
+
+		packages = append(packages, pkg)
 	}
 
-	sort.Slice(packages, func(i, j int) bool {
-		return packages[i].Name < packages[j].Name
+	slices.SortFunc(packages, func(a, b Package) int {
+		return cmp.Compare(a.Name, b.Name)
 	})
 
 	updateNames := make([]string, 0)
+	missingNames := make([]string, 0)
 	for _, p := range packages {
-		if p.Update != nil {
+		switch {
+		case p.NotInNixpkgs:
+			missingNames = append(missingNames, p.Name)
+		case p.Update != nil:
 			updateNames = append(updateNames, p.Name)
 		}
 	}
 
 	return &RunSummary{
-		Packages:    packages,
-		UpdateNames: updateNames,
+		Packages:     packages,
+		UpdateNames:  updateNames,
+		MissingNames: missingNames,
 	}, nil
 }
 
-/**
- * Get Nix packages using goroutines
- */
-func goGetPackages(paths []string, packageFn func(string) (*Package, error), progressMarker MarksProgress) ([]Package, error) {
+// lookupNames deduplicates the nixpkgs attribute names so the bulk evaluation
+// never asks for the same attribute twice.
+func lookupNames(checks []PackageCheck) []string {
+	seen := make(map[string]struct{}, len(checks))
+	names := make([]string, 0, len(checks))
 
-	packages := make([]Package, 0, len(paths))
-	results := make(chan *Package)
-	// There's an off chance we fill in more (unexpected) errors than we can drain
-	// so buffer up to number of paths + 1
-	errs := make(chan error, len(paths)+1)
-
-	var wg sync.WaitGroup
-
-	for _, path := range paths {
-		wg.Add(1)
-		go func(p string) {
-			defer wg.Done()
-			pkg, err := packageFn(p)
-			if err != nil {
-				errs <- err
-				return
-			}
-			results <- pkg
-			if err := progressMarker.inc(1); err != nil {
-				errs <- err
-			}
-		}(path)
-	}
-
-	go func() {
-		wg.Wait()
-		close(results)
-		close(errs)
-	}()
-
-	for pkg := range results {
-		if pkg != nil {
-			packages = append(packages, *pkg)
+	for _, check := range checks {
+		if _, ok := seen[check.LookupName]; ok {
+			continue
 		}
+		seen[check.LookupName] = struct{}{}
+		names = append(names, check.LookupName)
 	}
 
-	for err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if err := progressMarker.close(); err != nil {
-		return nil, err
-	}
-
-	return packages, nil
+	return names
 }

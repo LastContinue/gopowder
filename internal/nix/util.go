@@ -23,8 +23,3 @@ func expandTilde(path string, homeFinder func() (string, error)) (string, error)
 	// paths with no '~' and blank/empty paths
 	return path, nil
 }
-
-func green(s string) string {
-	// ANSI escape codes: green text
-	return "\x1b[32m" + s + "\x1b[0m"
-}

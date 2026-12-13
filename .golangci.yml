@@ -1,0 +1,68 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  # "standard" is errcheck, govet, ineffassign, staticcheck, unused. The rest
+  # are here because they catch mistakes this codebase can actually make:
+  # shelling out, formatting user config into Nix/Osascript, and wrapping
+  # errors that callers inspect.
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - nilerr
+    - prealloc
+    - predeclared
+    - revive
+    - unconvert
+    - unparam
+    - wastedassign
+
+  settings:
+    gocritic:
+      # Diagnostic checks only. The style tag would rewrite `func(a string,
+      # b string)` into `func(a, b string)` and similar, which is a formatting
+      # preference rather than a defect.
+      enabled-tags:
+        - diagnostic
+
+    revive:
+      # A curated set rather than revive's full default. `exported` is
+      # deliberately absent: this is a small command, and requiring a doc
+      # comment on every exported identifier would be a docs project of its
+      # own.
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: empty-block
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: range
+        - name: receiver-naming
+        - name: superfluous-else
+        - name: time-naming
+        - name: unexported-return
+        - name: unreachable-code
+        - name: var-declaration
+        - name: var-naming
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+issues:
+  # Report everything instead of the default cap, so CI output is complete.
+  max-issues-per-linter: 0
+  max-same-issues: 0

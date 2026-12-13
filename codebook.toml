@@ -1,8 +1,1 @@
-words = [
-    "Progressbar",
-    "SVA",
-    "Schollz",
-    "osascript",
-    "pkgs",
-    "ripgrep",
-]
+words = ["SVA", "gopowder", "launchd", "osascript", "pkgs", "ripgrep"]

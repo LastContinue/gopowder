@@ -1,12 +1,8 @@
 package nix
 
 import (
-	"bytes"
 	"errors"
-	"os/exec"
 	"reflect"
-	"slices"
-	"strings"
 	"testing"
 )
 
@@ -40,6 +36,15 @@ func (m MockDecoderThrowsError) DecodeIntoFlakeSettings(config string, fs *Flake
 	return errors.New(decoderErrorString)
 }
 
+type MockHostName struct {
+	name string
+	err  error
+}
+
+func (m MockHostName) HostName() (string, error) {
+	return m.name, m.err
+}
+
 type MockEval struct{}
 
 func (m MockEval) getMockPackages() []Package {
@@ -48,111 +53,74 @@ func (m MockEval) getMockPackages() []Package {
 		{
 			Name:           "PkgA",
 			CurrentVersion: new("1.0"),
-			Update:         new("2.0"),
 		},
 		{
 			Name:           "PkgB",
 			CurrentVersion: nil,
-			Update:         nil,
 		},
 		{
 			Name:           "PkgC",
 			CurrentVersion: new(" "),
-			Update:         nil,
 		},
 		{
 			Name:           "PkgD",
 			CurrentVersion: new("some_weird_setup"),
-			Update:         nil,
 		},
 		{
 			Name:           "PkgIgnore",
 			CurrentVersion: new("1.0.1"),
-			Update:         nil,
 		},
 		{
 			Name:           "PkgOverride",
 			CurrentVersion: new("1.0"),
-			Update:         new("2.0"),
 		},
 	}
 }
 
-func (m MockEval) getPackagePaths(_path string, _configName string) ([]string, error) {
-	return []string{
-		"/a/good/path",
-		"/a/non-versioned/path",
+func (m MockEval) getPackages(_flakeDir string, _configName string) ([]Package, error) {
+	return m.getMockPackages(), nil
+}
+
+func (m MockEval) getUnstableVersions(_names []string) (map[string]*string, error) {
+	return map[string]*string{
+		"PkgA":          new("2.0"),
+		"PkgD":          new("2.0"),
+		"PkgOverridden": new("2.0"),
 	}, nil
-}
-
-func (m MockEval) getPackageFromPath(path string) (*Package, error) {
-	packages := m.getMockPackages()
-	matches := map[string]Package{
-		"/a/good/path":                packages[0],
-		"/a/non-versioned/path":       packages[1],
-		"/another/non-versioned/path": packages[2],
-		"/the/best/path":              packages[3],
-		"/ignore/path":                packages[4],
-		"/override/path":              packages[5],
-	}
-
-	// If this doesn't find a match, we got a big problem...
-	pkg := matches[path]
-
-	return &pkg, nil
-}
-
-func (m MockEval) getUnstableVersion(_packageName string) (*string, error) {
-	return new("2.0"), nil
 }
 
 type MockUnstableVersionErrorsEval struct {
 	MockEval
 }
 
-func (m MockUnstableVersionErrorsEval) getUnstableVersion(_packageName string) (*string, error) {
-	return nil, errors.New("getUnstableVersion error")
+func (m MockUnstableVersionErrorsEval) getUnstableVersions(_names []string) (map[string]*string, error) {
+	return nil, errors.New("getUnstableVersions error")
 }
 
 type MockAllErrorEval struct {
-	MockUnstableVersionErrorsEval
+	MockEval
 }
 
-func (m MockAllErrorEval) getPackagePaths(_path string, _configName string) ([]string, error) {
-	return nil, errors.New("getPackagePaths error")
-}
-
-func (m MockAllErrorEval) getPackageFromPath(path string) (*Package, error) {
-	return nil, errors.New("getPackageFromPath error")
+func (m MockAllErrorEval) getPackages(_flakeDir string, _configName string) ([]Package, error) {
+	return nil, errors.New("getPackages error")
 }
 
 func TestNewFlakeSettings(t *testing.T) {
 
-	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, MockEval{})
+	hostName := "MockHostName"
+
+	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, MockEval{}, MockHostName{name: hostName})
 	if err != nil {
 		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
 	}
 
-	flakeSettingsNoConfigName, err := NewFlakeSettings("config.toml", MockDecoderNoConfigName{}, MockEval{})
+	// A decoder that sets no config name forces the host name fallback
+	flakeSettingsNoConfigName, err := NewFlakeSettings("config.toml", MockDecoderNoConfigName{}, MockEval{}, MockHostName{name: hostName})
 	if err != nil {
 		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
 	}
 
-	_, badDecoderErr := NewFlakeSettings("config.toml", MockDecoderThrowsError{}, MockEval{})
-
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-
-	cmd := exec.Command("scutil", "--get", "LocalHostName")
-
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("hostname failed: %v", err)
-	}
-
-	defaultConfigName := strings.TrimSpace(stdout.String())
+	_, badDecoderErr := NewFlakeSettings("config.toml", MockDecoderThrowsError{}, MockEval{}, MockHostName{name: hostName})
 
 	tests := []struct {
 		name string
@@ -172,7 +140,7 @@ func TestNewFlakeSettings(t *testing.T) {
 		{
 			name: "Sets FlakeConfig to Default When None Set",
 			got:  flakeSettingsNoConfigName.FlakeConfigName,
-			want: defaultConfigName,
+			want: hostName,
 		},
 		{
 			name: "Bad decoding throws error",
@@ -191,38 +159,54 @@ func TestNewFlakeSettings(t *testing.T) {
 	}
 }
 
-func TestFlakeSettings_SliceReturningMethods(t *testing.T) {
-
-	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, MockEval{})
-
-	if err != nil {
-		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
-	}
-
+func TestNewFlakeSettings_HostNameFallback(t *testing.T) {
 	tests := []struct {
 		name     string
-		settings GetsPackages
-		want     []string
+		decoder  Decoder
+		hostName GetsHostName
+		wantName string
+		wantErr  bool
 	}{
 		{
-			name:     "Gets (Package) Paths",
-			settings: flakeSettings,
-			want: []string{
-				"/a/good/path",
-				"/a/non-versioned/path"},
+			name:     "ignores host name when the config sets one",
+			decoder:  MockDecoder{},
+			hostName: MockHostName{err: errors.New("should not be called")},
+			wantName: "Good Config Name",
+		},
+		{
+			name:     "returns the host name when the config leaves it unset",
+			decoder:  MockDecoderNoConfigName{},
+			hostName: MockHostName{name: "Legit-Host-Name"},
+			wantName: "Legit-Host-Name",
+		},
+		{
+			name:     "propagates host name errors",
+			decoder:  MockDecoderNoConfigName{},
+			hostName: MockHostName{err: errors.New("scutil failed")},
+			wantErr:  true,
+		},
+		{
+			name:     "rejects an empty host name",
+			decoder:  MockDecoderNoConfigName{},
+			hostName: MockHostName{name: ""},
+			wantErr:  true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewFlakeSettings("config.toml", tt.decoder, MockEval{}, tt.hostName)
 
-			paths, error := tt.settings.GetPackagePaths()
-			if error != nil {
-				t.Error(error)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("NewFlakeSettings() error = %v, wantErr %v", err, tt.wantErr)
 			}
 
-			if !slices.Equal(paths, tt.want) {
-				t.Errorf("Expected paths to be %v, was actually, %v", tt.want, paths)
+			if tt.wantErr {
+				return
+			}
+
+			if got.FlakeConfigName != tt.wantName {
+				t.Errorf("FlakeConfigName = %q, want %q", got.FlakeConfigName, tt.wantName)
 			}
 		})
 	}
@@ -230,7 +214,7 @@ func TestFlakeSettings_SliceReturningMethods(t *testing.T) {
 
 func TestFlakeSettings_StringReturningMethods(t *testing.T) {
 
-	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, MockEval{})
+	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, MockEval{}, MockHostName{name: "MockHostName"})
 
 	if err != nil {
 		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
@@ -267,101 +251,128 @@ func TestFlakeSettings_StringReturningMethods(t *testing.T) {
 	}
 }
 
-func TestFlakeSettings_GetPackage(t *testing.T) {
+func TestFlakeSettings_GetPackages(t *testing.T) {
 	eval := MockEval{}
-	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, eval)
+	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, eval, MockHostName{name: "MockHostName"})
 	if err != nil {
 		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
 	}
 
-	allErrorEval := MockAllErrorEval{}
-	allErrorsFlakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, allErrorEval)
-	if err != nil {
-		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
-	}
-
-	unstableEval := MockUnstableVersionErrorsEval{}
-	unstableFlakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, unstableEval)
+	allErrorsFlakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, MockAllErrorEval{}, MockHostName{name: "MockHostName"})
 	if err != nil {
 		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
 	}
 
 	allPackages := eval.getMockPackages()
 
-	overridePkg := &allPackages[5]
+	overridePkg := allPackages[5]
 	overridePkg.Name = "PkgOverride (PkgOverridden)"
 
 	tests := []struct {
 		name     string
-		settings *FlakeSettings
+		settings GetsPackages
 		wantErr  bool
-		pkgPath  string
-		want     *Package
+		want     []PackageCheck
 	}{
 		{
-			name:     "Gets Packages",
+			// PkgB (nil version) and PkgC (empty version) can't be looked up,
+			// PkgIgnore is configured to be ignored
+			name:     "Filters ignores and non-versioned packages, applies overrides",
 			settings: flakeSettings,
 			wantErr:  false,
-			pkgPath:  "/a/good/path",
-			want:     &allPackages[0],
+			want: []PackageCheck{
+				{Package: allPackages[0], LookupName: "PkgA"},
+				{Package: allPackages[3], LookupName: "PkgD"},
+				{Package: overridePkg, LookupName: "PkgOverridden"},
+			},
 		},
 		{
-			name:     "Does not return package for a nil currentVersion",
-			settings: flakeSettings,
-			wantErr:  false,
-			pkgPath:  "/a/non-versioned/path",
-			want:     nil,
-		},
-		{
-			name:     "Does not return package for an empty string currentVersion",
-			settings: flakeSettings,
-			wantErr:  false,
-			pkgPath:  "/another/non-versioned/path",
-			want:     nil,
-		},
-		{
-			name:     "Does not return package in PackageDetails.Ignore",
-			settings: flakeSettings,
-			wantErr:  false,
-			pkgPath:  "/ignore/path",
-			want:     nil,
-		},
-		{
-			name:     "Overrides Name in PackageDetails.Override",
-			settings: flakeSettings,
-			wantErr:  false,
-			pkgPath:  "/override/path",
-			want:     overridePkg,
-		},
-		{
-			name: "Handles errors from getPackageFromPath",
-			//getPackageFromPath is the first GetNixData method to get hit, so "allErrors" will fire from there first
+			name:     "Handles errors from getPackages",
 			settings: allErrorsFlakeSettings,
 			wantErr:  true,
-			pkgPath:  "",
-		},
-		{
-			name: "Handles errors from getUnstableVersion",
-			//We need to get deep enough getUnstableVersion to fire, so we need a different FlakeSettings
-			settings: unstableFlakeSettings,
-			wantErr:  true,
-			pkgPath:  "/a/good/path",
-			want:     &allPackages[0],
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 
-			got, err := tt.settings.GetPackage(tt.pkgPath)
+			got, err := tt.settings.GetPackages()
 
 			if (err != nil) != tt.wantErr {
-				t.Errorf("GetPackage() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("GetPackages() error = %v, wantErr %v", err, tt.wantErr)
+				return
 			}
 
 			if !tt.wantErr && !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("Expected GetPackage(%s) to be '%v', was actually, '%v'", tt.pkgPath, tt.want, got)
+				t.Errorf("Expected GetPackages() to be '%v', was actually, '%v'", tt.want, got)
 			}
 		})
+	}
+}
+
+// A config without a [pkgs] section must not panic
+func TestFlakeSettings_GetPackagesWithoutPkgsSection(t *testing.T) {
+	noPkgsSettings, err := NewFlakeSettings("config.toml", MockDecoderNoConfigName{}, MockEval{}, MockHostName{name: "MockHostName"})
+	if err != nil {
+		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
+	}
+
+	allPackages := MockEval{}.getMockPackages()
+
+	// Without a [pkgs] section nothing is ignored, so PkgIgnore survives too
+	want := []PackageCheck{
+		{Package: allPackages[0], LookupName: "PkgA"},
+		{Package: allPackages[3], LookupName: "PkgD"},
+		{Package: allPackages[4], LookupName: "PkgIgnore"},
+		{Package: allPackages[5], LookupName: "PkgOverride"},
+	}
+
+	got, err := noPkgsSettings.GetPackages()
+	if err != nil {
+		t.Fatalf("GetPackages() error = %v", err)
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Expected GetPackages() to be '%v', was actually, '%v'", want, got)
+	}
+}
+
+func TestFlakeSettings_GetUnstableVersions(t *testing.T) {
+	flakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, MockEval{}, MockHostName{name: "MockHostName"})
+	if err != nil {
+		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
+	}
+
+	unstableEval := MockUnstableVersionErrorsEval{}
+	unstableFlakeSettings, err := NewFlakeSettings("config.toml", MockDecoder{}, unstableEval, MockHostName{name: "MockHostName"})
+	if err != nil {
+		t.Fatalf("NewFlakeSettings instantiation error: %v", err)
+	}
+
+	got, err := flakeSettings.GetUnstableVersions([]string{"PkgA"})
+	if err != nil {
+		t.Fatalf("GetUnstableVersions() error = %v", err)
+	}
+
+	want := map[string]*string{
+		"PkgA":          new("2.0"),
+		"PkgD":          new("2.0"),
+		"PkgOverridden": new("2.0"),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Expected GetUnstableVersions() to be '%v', was actually, '%v'", want, got)
+	}
+
+	if _, err := unstableFlakeSettings.GetUnstableVersions([]string{"PkgA"}); err == nil {
+		t.Error("Expected GetUnstableVersions() to return an error")
+	}
+
+	// With nothing to look up, the generator must not be called at all
+	empty, err := unstableFlakeSettings.GetUnstableVersions(nil)
+	if err != nil {
+		t.Errorf("GetUnstableVersions() with no names should not error, got %v", err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("Expected GetUnstableVersions() with no names to be empty, was actually, '%v'", empty)
 	}
 }

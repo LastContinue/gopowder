@@ -42,11 +42,7 @@ func TestExpandTilde(t *testing.T) {
 
 	for _, tt := range tests {
 
-		getHome := func() (string, error) {
-			return os.UserHomeDir()
-		}
-
-		expandedPath, err := expandTilde(tt.have, getHome)
+		expandedPath, err := expandTilde(tt.have, os.UserHomeDir)
 		if err != nil {
 			t.Error(err)
 		}
@@ -66,15 +62,5 @@ func TestExpandTildeNoHomeDir(t *testing.T) {
 	homeless, err := expandTilde("/a/good/path", getHome)
 	if err == nil && homeless != "" {
 		t.Error("TestExpandTilde still found os.UserHomeDir when $HOME was unset")
-	}
-}
-
-func TestGreenText(t *testing.T) {
-	regularText := "Regular Text"
-	greenText := green(regularText)
-
-	// Not going too hard on this, just want to make sure that "foo" != green("foo")
-	if greenText == regularText {
-		t.Errorf("Expected green(%s) to NOT be '%s', was actually, '%s'", regularText, regularText, greenText)
 	}
 }

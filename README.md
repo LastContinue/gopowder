@@ -30,17 +30,15 @@ out... but what about... and maybe this thing... and wow this is kinda slow and 
 and what if I want to run it every day at X time... 😅
 
 So I decided I would write an actual program to run the Nix commands and then wrangle the data that came from them. This would hopefully make
-it easier for tabular output, progress spinners, progress bars, and putting into a .plist so [Launchd](https://en.wikipedia.org/wiki/Launchd) could run it every day at noon and give me a notification if there were updates. Oh and instead of running `Nix Command for Each Package` sequentially, I could run them all in parallel (hopefully much faster) without losing my mind (yes "fork process" is a thing. "No" I don't want to use that)
+it easier for tabular output, progress spinners, and putting into a .plist so [Launchd](https://en.wikipedia.org/wiki/Launchd) could run it every day at noon and give me a notification if there were updates.
 
-"Yes, but what language?..." I thought to myself. My first though was **Go**, as its concurrency mechanisms are top-notch, however, the current meta is "Rewrite it in Rust".
+"Yes, but what language?..." I thought to myself. My first though was **Go**, however, the current meta is "Rewrite it in Rust".
 
 So I did! 🦀🦀🦀
 
 You can find it here, [Platypus Powder Ping](https://github.com/LastContinue/platypus-powder-ping)
 
-However, this repo is my "Original Vision", written in **Go** and it was fun to do something in a language I'm more familiar with, and see the different approaches to concurrency, error handling, etc first hand (I may write a think-piece about this at a later date).
-
-Noteworthy, the performance between the two apps is roughly the same. This shocked me a bit because the Rust hype is "fast" but since the bottle neck is waiting on Nix, both languages can spin up concurrency faster than Nix can execute them.
+However, this repo is my "Original Vision", written in **Go** and it was fun to do something in a language I'm more familiar with, and see the different approaches to solving the same problem first hand (I may write a think-piece about this at a later date).
 
 ## Setup
 

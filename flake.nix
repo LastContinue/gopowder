@@ -1,5 +1,5 @@
 {
-  description = "Basic Rust Flake";
+  description = "A small Go utility for checking Nix Darwin packages for updates";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

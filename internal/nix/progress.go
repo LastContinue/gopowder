@@ -1,81 +1,83 @@
 package nix
 
 import (
+	"fmt"
+	"os"
+	"strings"
 	"time"
 
-	"github.com/briandowns/spinner"
-	"github.com/schollz/progressbar/v3"
+	"github.com/pterm/pterm"
+	"golang.org/x/term"
+
+	"github.com/lastcontinue/gopowder/internal/console"
 )
 
-// Trying to make any future/different progress bars
-// use the same interface since I keep changing my mind
-// on what I want to use.
-// Also will be good for testing
-type MarksProgress interface {
-	inc(int) error
-	close() error
-}
+// spinnerFrames is the little thinking face: ◡◡ ⊙⊙ ◠◠
+var spinnerFrames = []string{"◡◡", "⊙⊙", "◠◠"}
 
-// Wrapping 3rd party progressbar.ProgressBar
-// Not entirely sure how to test this either since it's just a thin
-// wrapper over 3rd party code
-type SPProgressBar struct {
-	*progressbar.ProgressBar
-}
+// spinnerDelay is how long each frame stays on screen.
+const spinnerDelay = 125 * time.Millisecond
 
-func (s *SPProgressBar) inc(i int) error {
-	return s.Add(i)
-}
-
-func (s *SPProgressBar) close() error {
-	return s.Close()
-}
-
-func StartSPProgressBar(length int) MarksProgress {
-	pb := progressbar.NewOptions(length,
-		progressbar.OptionEnableColorCodes(true),
-		progressbar.OptionSetDescription("Processing Paths"),
-		progressbar.OptionShowCount(),
-		progressbar.OptionSetElapsedTime(false),
-		progressbar.OptionSetPredictTime(false),
-		progressbar.OptionSetTheme(progressbar.Theme{
-			Saucer:        "[cyan]#[reset]",
-			SaucerPadding: "[cyan]-[reset]",
-			BarStart:      "",
-			BarEnd:        "",
-		}))
-
-	return &SPProgressBar{pb}
-}
+const clearLine = "\r\033[K"
 
 func spinWhile[T any](message string, finalMessage string, dataFn func() (T, error)) (T, error) {
 	var zilch T
 
-	s, err := getSpinner(message, finalMessage)
-	defer s.Stop()
+	// The spinner only animates on a terminal. When it can't, write the plain
+	// start and end lines so pipes and launchd logs still have a trace of the
+	// work being done.
+	if !isTerminal() {
+		writeOut(strings.TrimRight(message, "\n") + "\n")
+		defer writeOut(finalMessage)
+		return dataFn()
+	}
+
+	s, err := startSpinner(message)
 	if err != nil {
 		return zilch, err
 	}
-	s.Start()
 
-	output, err := dataFn()
-	if err != nil {
-		return zilch, err
-	}
+	// pterm's RemoveWhenDone clears the spinner line on Stop, so the final
+	// message takes its place. The explicit clear repeats that so this doesn't
+	// depend on what Stop leaves behind.
+	defer func() {
+		_ = s.Stop()
+		writeOut(clearLine + finalMessage)
+	}()
 
-	return output, nil
+	return dataFn()
 }
 
-func getSpinner(message string, finalMessage string) (*spinner.Spinner, error) {
-	// Unlike the progress bars, I'm completely happy with this spinner though! Love the little
-	// eyes ◡◡⊙⊙◠◠ !
-	//  Might abstract away from this if it starts causing problems in testing.
-	s := spinner.New(spinner.CharSets[10], 125*time.Millisecond)
-	err := s.Color("green")
-	if err != nil {
-		return nil, err
+// writeOut writes to stdout and drops the error: a CLI has nowhere useful to
+// report that it could not write its own progress output.
+func writeOut(s string) {
+	_, _ = fmt.Fprint(os.Stdout, s)
+}
+
+// isTerminal reports whether stdout can be painted on.
+func isTerminal() bool {
+	return term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+func startSpinner(message string) (*pterm.SpinnerPrinter, error) {
+	// pterm picks its color support from the environment at init, but the
+	// NO_COLOR decision belongs to console.Enabled so the spinner and the table
+	// cannot drift apart on when color is allowed.
+	if console.Enabled(os.Stdout) {
+		pterm.EnableColor()
+	} else {
+		pterm.DisableColor()
 	}
-	s.Suffix = message
-	s.FinalMSG = finalMessage
-	return s, nil
+
+	return pterm.DefaultSpinner.
+		WithWriter(os.Stdout).
+		WithStyle(pterm.NewStyle(pterm.FgGreen)).
+		WithMessageStyle(pterm.NewStyle(pterm.FgDefault)).
+		WithSequence(spinnerFrames...).
+		WithDelay(spinnerDelay).
+		WithShowTimer(false).
+		WithRemoveWhenDone(true).
+		// pterm prints "<frame> <text>", so the leading spacer the old suffix
+		// carried would double up on it.
+		Start(strings.TrimLeft(message, " "))
 }
